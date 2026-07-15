@@ -1,8 +1,24 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
+/* mmc
+ * query.ts — 核心查询循环（Agent Loop 的心脏）
+ *
+ * 这个文件实现了与 AI 模型交互的主循环，包括：
+ *   1. 向 AI 模型发送请求（流式响应）
+ *   2. 执行模型返回的工具调用（tool_use）
+ *   3. 将工具结果反馈给模型，开启下一轮对话
+ *   4. 处理各种错误恢复路径（上下文过长、输出截断等）
+ *   5. 自动压缩上下文（避免 token 超限）
+ *
+ * 整体架构：C++ 状态机 + 协程
+ *   - State 结构体保存跨迭代的可变状态
+ *   - while(true) 主循环代替递归，避免调用栈溢出
+ *   - async function* 生成器协程向外"流式"输出消息事件
+ */
 import type {
   ToolResultBlockParam,
   ToolUseBlock,
 } from '@anthropic-ai/sdk/resources/index.mjs'
+// mmc `import type` 相当于 C++ 的前向声明：仅引入类型信息，运行时代码中完全消失。
 import type { CanUseToolFn } from './hooks/useCanUseTool.js'
 import { FallbackTriggeredError } from './services/api/withRetry.js'
 import {
@@ -19,6 +35,12 @@ const contextCollapse = feature('CONTEXT_COLLAPSE')
   ? (require('./services/contextCollapse/index.js') as typeof import('./services/contextCollapse/index.js'))
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
+// mmc `feature('X') ? require(...) : null` 相当于 C++ 的条件编译：
+// mmc   #ifdef REACTIVE_COMPACT
+// mmc   #include "reactiveCompact.h"
+// mmc   #endif
+// mmc Bun 打包时未启用的分支被完全消除，不进入最终产物（零体积开销）。
+// mmc TypeScript 中 `as typeof import(...)` 是类型断言，相当于 C++ 的 static_cast<T*>。
 import {
   logEvent,
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -120,6 +142,16 @@ const taskSummaryModule = feature('BG_SESSIONS')
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
+/* mmc
+ * yieldMissingToolResultBlocks — 为孤立的 tool_use 块补充错误结果
+ *
+ * 场景：流式响应中途发生异常，已收到 tool_use 块但未能执行工具。
+ * API 要求：每个 tool_use 块都必须有对应的 tool_result 块，否则后续请求会 400。
+ * 这个生成器为每个孤立的 tool_use 生成一条包含错误信息的 tool_result。
+ *
+ * C++ 类比：`function*` 是 C++20 协程生成器，每次 yield 产生一个值。
+ * TypeScript 中 `function*` 是同步生成器，`async function*` 是异步生成器。
+ */
 function* yieldMissingToolResultBlocks(
   assistantMessages: AssistantMessage[],
   errorMessage: string,
@@ -163,6 +195,10 @@ function* yieldMissingToolResultBlocks(
  */
 const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3
 
+// mmc "扣押"（withhold）模式：发现可恢复的错误时，不立即 yield 给调用方，
+// mmc 而是暂扣消息，等待恢复尝试。若恢复成功则丢弃错误消息继续循环；
+// mmc 若恢复失败才 yield 错误。这防止 SDK 消费者（如 claude-desktop）
+// mmc 看到中间态错误而提前终止会话。
 /**
  * Is this a max_output_tokens error message? If so, the streaming loop should
  * withhold it from SDK callers until we know whether the recovery loop can
@@ -178,6 +214,21 @@ function isWithheldMaxOutputTokens(
   return msg?.type === 'assistant' && msg.apiError === 'max_output_tokens'
 }
 
+/* mmc
+ * QueryParams — query() 函数的输入参数类型（C++ 类比：函数参数的 struct 封装）
+ *
+ * 字段说明：
+ *   messages           — 完整对话历史（每轮追加后传入）
+ *   systemPrompt       — System Prompt（模型行为指令）
+ *   userContext        — 用户上下文变量（键值对）
+ *   systemContext      — 系统环境变量（CWD、git 状态等）
+ *   canUseTool         — 权限检查回调（允许/拒绝/询问）
+ *   toolUseContext     — 工具执行的完整运行时上下文
+ *   fallbackModel      — 主模型不可用时的备用模型
+ *   maxOutputTokensOverride — 覆盖默认输出 token 上限（恢复路径使用）
+ *   taskBudget         — API 级别 token 预算（区别于 USD 预算）
+ *   deps               — 依赖注入（测试时可替换为 mock）
+ */
 export type QueryParams = {
   messages: Message[]
   systemPrompt: SystemPrompt
@@ -201,6 +252,22 @@ export type QueryParams = {
 // -- query loop state
 
 // Mutable state carried between loop iterations
+/* mmc
+ * State — 跨循环迭代的可变状态（C++ 类比：循环体外声明的 struct 局部变量）
+ *
+ * 设计选择：使用整体替换（state = {...state, field: newVal}）而非逐字段赋值。
+ * 原因：每个 continue 点需要同时更新多个字段，整体替换保证原子性，
+ * 避免字段遗漏（C++ 中类似用新 struct 赋值而非逐个修改成员）。
+ *
+ * 字段说明：
+ *   messages                    — 当前轮次的消息历史
+ *   autoCompactTracking         — 自动压缩的状态追踪（熔断器计数等）
+ *   maxOutputTokensRecoveryCount — 输出 token 超限恢复次数（上限 3）
+ *   hasAttemptedReactiveCompact — 是否已尝试响应式压缩（防止重复尝试）
+ *   maxOutputTokensOverride     — 本轮的输出 token 上限覆盖值
+ *   turnCount                   — 当前轮次计数（用于轮次上限检查）
+ *   transition                  — 上次迭代的转移原因（用于测试断言，无需检查消息内容）
+ */
 type State = {
   messages: Message[]
   toolUseContext: ToolUseContext
@@ -216,6 +283,21 @@ type State = {
   transition: Continue | undefined
 }
 
+/* mmc
+ * query() — 公开导出的入口函数，委托给 queryLoop()
+ *
+ * 返回类型 AsyncGenerator<事件联合类型, Terminal>：
+ *   - C++20 类比：co_yield 多种事件类型，最终 co_return Terminal 退出码
+ *   - StreamEvent        — 流式 token 事件（打字效果用）
+ *   - RequestStartEvent  — 每轮 API 调用开始信号
+ *   - Message            — 完整消息（assistant/user/system/tool_use_summary）
+ *   - TombstoneMessage   — 流式回退时作废的旧消息（从 UI 删除）
+ *   - ToolUseSummaryMessage — 工具调用批次摘要（Haiku 异步生成）
+ *   - Terminal           — 最终退出原因（completed/aborted/prompt_too_long 等）
+ *
+ * `yield*` 委托给 queryLoop()，相当于将子生成器的所有 yield 值透传：
+ * C++ 类比：for (auto& v : queryLoop(...)) co_yield v; co_return result;
+ */
 export async function* query(
   params: QueryParams,
 ): AsyncGenerator<
@@ -304,6 +386,24 @@ async function* queryLoop(
   )
 
   // eslint-disable-next-line no-constant-condition
+  // mmc eslint-disable-next-line no-constant-condition 是 lint 禁用注释，允许 while(true)。
+  /* mmc
+   * while(true) 主循环 — 每次迭代代表一个 LLM API 调用轮次。
+   *
+   * 为什么用循环而非递归？
+   * 直觉上每次工具调用后"递归"调用自己更自然，但 JavaScript 没有尾调用优化（TCO），
+   * 深度递归会栈溢出（C++ 有 TCO 所以没此问题）。
+   * 用 `state = next; continue` 实现尾调用语义：零栈开销，语义等价。
+   *
+   * 循环的 7 个阶段：
+   *   Phase 1 — Setup：初始化本轮变量
+   *   Phase 2 — Context：应用压缩管线（L0-L4）
+   *   Phase 3 — API：流式 LLM 调用 + 边收边执行工具
+   *   Phase 4 — Recovery：错误恢复（PTL/MOT/Media）
+   *   Phase 5 — Tools：收集剩余工具执行结果
+   *   Phase 6 — Attachments：追加附件消息（记忆、技能发现等）
+   *   Phase 7 — Transition：决定继续下一轮或退出
+   */
   while (true) {
     // Destructure state at the top of each iteration. toolUseContext alone
     // is reassigned within an iteration (queryTracking, messages updates);
@@ -376,6 +476,8 @@ async function* queryLoop(
     const persistReplacements =
       querySource.startsWith('agent:') ||
       querySource.startsWith('repl_main_thread')
+    // mmc Phase 2 开始：上下文压缩管线（从轻到重，逐级尝试）
+    // mmc 每一级都尽量保护 KV Cache Prefix，同时减少 token 消耗。
     messagesForQuery = await applyToolResultBudget(
       messagesForQuery,
       toolUseContext.contentReplacementState,
@@ -392,6 +494,8 @@ async function* queryLoop(
           .map(t => t.name),
       ),
     )
+    // mmc L0 完成：Tool Output Budget — 将超大工具输出持久化到磁盘，上下文只保留预览。
+    // mmc 触发条件：单工具 > 50K 字符，或单消息所有工具输出之和 > 200K 字符。
 
     // Apply snip before microcompact (both may run — they are not mutually exclusive).
     // snipTokensFreed is plumbed to autocompact so its threshold check reflects
@@ -408,6 +512,7 @@ async function* queryLoop(
       }
       queryCheckpoint('query_snip_end')
     }
+    // mmc L1 完成：Snip Compact — 裁剪旧消息以适配上下文窗口，保护 Cache Prefix。
 
     // Apply microcompact before autocompact
     queryCheckpoint('query_microcompact_start')
@@ -424,6 +529,7 @@ async function* queryLoop(
       ? microcompactResult.compactionInfo?.pendingCacheEdits
       : undefined
     queryCheckpoint('query_microcompact_end')
+    // mmc L2 完成：MicroCompact — 按时间衰减压缩 tool_result，越老压缩越狠。
 
     // Project the collapsed context view and maybe commit more collapses.
     // Runs BEFORE autocompact so that if collapse gets us under the
@@ -445,6 +551,7 @@ async function* queryLoop(
       )
       messagesForQuery = collapseResult.messages
     }
+    // mmc L3 完成（按需）：Context Collapse — 约 85% 窗口时触发，折叠式结构化摘要。
 
     const fullSystemPrompt = asSystemPrompt(
       appendSystemContext(systemPrompt, systemContext),
@@ -541,6 +648,8 @@ async function* queryLoop(
         consecutiveFailures,
       }
     }
+    // mmc L4 完成（按需）：AutoCompact — 约 90% 窗口时触发，六阶段全量总结流水线。
+    // mmc 熔断器保护：连续失败 3 次后停止重试，防止大量浪费 API 调用。
 
     //TODO: no need to set toolUseContext.messages during set-up since it is updated here
     toolUseContext = {
@@ -647,6 +756,8 @@ async function* queryLoop(
       }
     }
 
+    // mmc Phase 3 开始：API 流式调用。
+    // mmc attemptWithFallback 控制降级重试：主模型不可用时切换到 fallbackModel 重试一次。
     let attemptWithFallback = true
 
     queryCheckpoint('query_api_loop_start')
@@ -656,6 +767,9 @@ async function* queryLoop(
         try {
           let streamingFallbackOccured = false
           queryCheckpoint('query_api_streaming_start')
+          // mmc `for await (const message of ...)` 是 C++ range-based for 的异步版本：
+          // mmc 相当于 for (auto& msg : asyncCoroutine) { ... }
+          // mmc deps.callModel 返回 AsyncGenerator，每个 yield 是一条流式消息。
           for await (const message of deps.callModel({
             messages: prependUserContext(messagesForQuery, userContext),
             systemPrompt: fullSystemPrompt,
@@ -796,6 +910,11 @@ async function* queryLoop(
             // feature() only works in if/ternary conditions (bun:bundle
             // tree-shaking constraint), so the collapse check is nested
             // rather than composed.
+            // mmc "扣押"逻辑：检测到可恢复错误时设置 withheld=true，不 yield 给调用方。
+            // mmc 三类可扣押错误：
+            // mmc   prompt_too_long  — 上下文超限（413）
+            // mmc   max_output_tokens — 输出被截断
+            // mmc   media_size_error  — 图像过大
             let withheld = false
             if (feature('CONTEXT_COLLAPSE')) {
               if (
@@ -839,6 +958,9 @@ async function* queryLoop(
                 !toolUseContext.abortController.signal.aborted
               ) {
                 for (const toolBlock of msgToolUseBlocks) {
+                  // mmc "边收边执行"优化：不等 API 响应结束就立即开始执行工具。
+                  // mmc LLM 流式响应中 tool_use 块通常在响应前段出现，立即调用 addTool()
+                  // mmc 可将工具执行时间与 LLM 生成时间重叠，显著降低用户体感延迟。
                   streamingToolExecutor.addTool(toolBlock, message)
                 }
               }
@@ -1062,6 +1184,21 @@ async function* queryLoop(
     if (!needsFollowUp) {
       const lastMessage = assistantMessages.at(-1)
 
+      /* mmc
+       * Phase 4：错误恢复路径。
+       * needsFollowUp=false 表示本轮没有工具调用（或工具已全部执行完毕），
+       * 此时检查是否有被扣押的错误需要处理。
+       *
+       * Prompt-Too-Long 三级降级：
+       *   Tier 1: Context Collapse drain（已暂存的折叠结果，零 LLM 调用）
+       *   Tier 2: Reactive Compact（响应式压缩，一次 LLM 调用）
+       *   Tier 3: 放弃恢复，暴露错误给调用方
+       *
+       * Max-Output-Tokens 恢复：
+       *   Step 1: Token 升级（8K → 64K，每轮仅一次）
+       *   Step 2: 多轮恢复注入（最多 3 次，每次注入续写提示）
+       *   Step 3: 耗尽，暴露错误
+       */
       // Prompt-too-long recovery: the streaming loop withheld the error
       // (see withheldByCollapse / withheldByReactive above). Try collapse
       // drain first (cheap, keeps granular context), then reactive compact
@@ -1264,6 +1401,9 @@ async function* queryLoop(
         return { reason: 'completed' }
       }
 
+      // mmc Stop Hooks：在模型输出完成后、工具执行前触发的扩展点。
+      // mmc 可以注入阻塞错误（blockingErrors），触发 stop_hook_blocking 转移，让模型重新考虑。
+      // mmc 也可以设置 preventContinuation=true，强制终止循环。
       const stopHookResult = yield* handleStopHooks(
         messagesForQuery,
         assistantMessages,
@@ -1305,6 +1445,8 @@ async function* queryLoop(
         continue
       }
 
+      // mmc Token 预算续写检查：若模型在预算内未完成，注入续写提示让它继续。
+      // mmc 边际递减检测：连续 3 次续写且每次增量 < 500 token，认为收益递减，停止续写。
       if (feature('TOKEN_BUDGET')) {
         const decision = checkTokenBudget(
           budgetTracker!,
@@ -1362,7 +1504,12 @@ async function* queryLoop(
 
     queryCheckpoint('query_tool_execution_start')
 
-
+    /* mmc
+     * Phase 5：工具执行
+     * 选择执行路径：
+     *   streamingToolExecutor — 流式执行器（已在 Phase 3 边收边启动），收集剩余结果
+     *   runTools              — 同步顺序执行器（流式执行器未启用时使用）
+     */
     if (streamingToolExecutor) {
       logEvent('tengu_streaming_tool_execution_used', {
         tool_count: toolUseBlocks.length,
@@ -1577,6 +1724,11 @@ async function* queryLoop(
       return cmd.mode === 'task-notification' && cmd.agentId === currentAgentId
     })
 
+    // mmc Phase 6：追加附件消息
+    // mmc 在工具结果收集完毕后，追加各类附件到本轮消息历史：
+    // mmc   1. 队列命令（任务通知、用户排队输入的命令）
+    // mmc   2. 记忆预取结果（若 Sonnet 已完成相关记忆检索）
+    // mmc   3. 技能发现结果（新触发的条件技能）
     for await (const attachment of getAttachmentMessages(
       null,
       updatedToolUseContext,
@@ -1712,6 +1864,13 @@ async function* queryLoop(
     }
 
     queryCheckpoint('query_recursive_call')
+    /* mmc
+     * Phase 7：转移（Transition）
+     * `state = next; continue` 实现尾调用语义（无递归栈增长）。
+     * C++ 类比：相当于将所有参数赋值后 goto loop_start。
+     * transition.reason 记录本次继续的原因，供测试断言使用：
+     *   next_turn — 正常继续（有工具调用结果）
+     */
     const next: State = {
       messages: [...messagesForQuery, ...assistantMessages, ...toolResults],
       toolUseContext: toolUseContextWithQueryTracking,
